@@ -3,6 +3,7 @@ package io.phasetwo.keycloak.magic.auth.util;
 import com.google.common.collect.ImmutableList;
 import io.phasetwo.keycloak.magic.auth.cloudflare.TurnstileAssessmentRequest;
 import io.phasetwo.keycloak.magic.auth.cloudflare.TurnstileResponse;
+import jakarta.ws.rs.core.Response;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -15,12 +16,12 @@ import org.apache.http.client.methods.HttpPost;
 import org.apache.http.entity.StringEntity;
 import org.apache.http.util.EntityUtils;
 import org.keycloak.authentication.AuthenticationFlowContext;
+import org.keycloak.authentication.AuthenticationFlowError;
 import org.keycloak.authentication.ValidationContext;
 import org.keycloak.connections.httpclient.HttpClientProvider;
 import org.keycloak.models.AuthenticatorConfigModel;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.provider.ProviderConfigProperty;
-import org.keycloak.services.ServicesLogger;
 import org.keycloak.util.JsonSerialization;
 import org.keycloak.utils.StringUtil;
 
@@ -135,16 +136,57 @@ public class CloudflareTurnstile {
     return request;
   }
 
+  private static final List<String> REQUIRED_CONFIG_KEYS =
+      List.of(CF_SITE_KEY, CF_SITE_SECRET, CF_ACTION);
+
+  /** Returns the required config keys that are missing or blank; all of them when config is null. */
+  public static List<String> getMissingConfigKeys(AuthenticatorConfigModel authenticatorConfig) {
+    if (authenticatorConfig == null || authenticatorConfig.getConfig() == null) {
+      return REQUIRED_CONFIG_KEYS;
+    }
+    Map<String, String> config = authenticatorConfig.getConfig();
+    return REQUIRED_CONFIG_KEYS.stream().filter(k -> StringUtil.isBlank(config.get(k))).toList();
+  }
+
   public static boolean isTurnstileCaptchaConfigured(AuthenticatorConfigModel authenticatorConfig) {
     if (authenticatorConfig == null) {
       log.debug("Authentication model config is null");
       return false;
     }
+    return getMissingConfigKeys(authenticatorConfig).isEmpty();
+  }
 
+  /**
+   * True when a site key or secret has been entered but the config is still incomplete. Used by
+   * steps where an empty config means "Turnstile off" to tell an unfinished setup apart from one
+   * that was never started.
+   */
+  public static boolean isTurnstileCaptchaPartiallyConfigured(
+      AuthenticatorConfigModel authenticatorConfig) {
+    if (authenticatorConfig == null
+        || authenticatorConfig.getConfig() == null
+        || isTurnstileCaptchaConfigured(authenticatorConfig)) {
+      return false;
+    }
     Map<String, String> config = authenticatorConfig.getConfig();
-    return !StringUtil.isNullOrEmpty(config.get(CF_SITE_KEY))
-        && !StringUtil.isNullOrEmpty(config.get(CF_SITE_KEY))
-        && !StringUtil.isNullOrEmpty(config.get(CF_ACTION));
+    return !StringUtil.isBlank(config.get(CF_SITE_KEY))
+        || !StringUtil.isBlank(config.get(CF_SITE_SECRET));
+  }
+
+  /**
+   * Fails the current execution closed because its Turnstile config is incomplete, so a
+   * misconfigured step blocks login until the setup is finished instead of letting users through.
+   */
+  public static void failNotConfigured(AuthenticationFlowContext context) {
+    log.warnf(
+        "Cloudflare Turnstile is not configured for execution %s; missing or blank: %s",
+        context.getExecution().getId(), getMissingConfigKeys(context.getAuthenticatorConfig()));
+    Response errorPage =
+        context
+            .form()
+            .setError(MSG_CAPTCHA_NOT_CONFIGURED)
+            .createErrorPage(Response.Status.INTERNAL_SERVER_ERROR);
+    context.failure(AuthenticationFlowError.INTERNAL_ERROR, errorPage);
   }
 
   public static boolean validate(
@@ -153,26 +195,50 @@ public class CloudflareTurnstile {
       String remoteAddr,
       KeycloakSession session) {
 
+    if (StringUtil.isBlank(turnstileResponse)) {
+      log.debug("No Turnstile token was submitted");
+      return false;
+    }
+
+    // Every failure below fails closed. Log lines never include the token or the secret.
+    HttpResponse response;
     try {
       HttpPost request = buildAssessmentRequest(remoteAddr, turnstileResponse, config);
       HttpClient httpClient = session.getProvider(HttpClientProvider.class).getHttpClient();
-      HttpResponse response = httpClient.execute(request);
-
-      if (response.getStatusLine().getStatusCode() != HttpStatus.SC_OK) {
-        log.errorf("Could not create Turnstile assessment: %s", response.getStatusLine());
-        EntityUtils.consumeQuietly(response.getEntity());
-        throw new Exception(response.getStatusLine().getReasonPhrase());
-      }
-
-      var assessment =
-          JsonSerialization.readValue(response.getEntity().getContent(), TurnstileResponse.class);
-      log.tracef("Got assessment response: %s", assessment);
-
-      return assessment.isSuccess() && config.getAction().equals(assessment.getAction());
+      response = httpClient.execute(request);
     } catch (Exception e) {
-      ServicesLogger.LOGGER.recaptchaFailed(e);
-
+      log.warnf("Turnstile siteverify call failed: %s", e.toString());
       return false;
     }
+
+    if (response.getStatusLine().getStatusCode() != HttpStatus.SC_OK) {
+      log.warnf("Turnstile siteverify returned %s", response.getStatusLine());
+      EntityUtils.consumeQuietly(response.getEntity());
+      return false;
+    }
+
+    TurnstileResponse assessment;
+    try {
+      assessment =
+          JsonSerialization.readValue(response.getEntity().getContent(), TurnstileResponse.class);
+    } catch (Exception e) {
+      log.warnf("Could not parse Turnstile siteverify reply: %s", e.toString());
+      return false;
+    }
+
+    boolean actionMatches = config.getAction().equals(assessment.getAction());
+    if (!assessment.isSuccess() || !actionMatches) {
+      log.warnf(
+          "Turnstile verification rejected: success=%s error-codes=%s hostname=%s"
+              + " action=%s expectedAction=%s ratelimited=%s",
+          assessment.isSuccess(),
+          assessment.getErrorCodes(),
+          assessment.getHostname(),
+          assessment.getAction(),
+          config.getAction(),
+          assessment.getMetadata() == null ? null : assessment.getMetadata().getRatelimited());
+      return false;
+    }
+    return true;
   }
 }
