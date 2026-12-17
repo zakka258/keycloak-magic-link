@@ -4,7 +4,7 @@
   <groupId>io.phasetwo.keycloak</groupId>
   <artifactId>keycloak-magic-link</artifactId>
   <packaging>jar</packaging>
-  <version>0.96-SNAPSHOT</version>
+  <version>0.104-SNAPSHOT</version>
 
   <name>Phase Two Keycloak Magic link</name>
   <description>Magic link implementation.</description>
@@ -35,7 +35,7 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <main.java.package>io.phasetwo.keycloak.magic</main.java.package>
     <junit.version>4.13.2</junit.version>
-    <keycloak.version>26.8.0</keycloak.version>
+    <keycloak.version>26.8.3</keycloak.version>
     <lombok.version>1.18.46</lombok.version>
     <auto-service.version>1.1.1</auto-service.version>
     <ossrh.url>https://ossrh-staging-api.central.sonatype.com</ossrh.url>
@@ -290,6 +290,19 @@
             <artifactId>jacoco-maven-plugin</artifactId>
             <version>${jacoco.version}</version>
             <executions>
+              <!--   measure the unit tests too: they run in the Maven JVM, not in the container  -->
+              <execution>
+                <id>prepare-agent</id>
+                <goals>
+                  <goal>prepare-agent</goal>
+                </goals>
+                <configuration>
+                  <destFile>${project.build.directory}/jacoco-report/jacoco-unit.exec</destFile>
+                  <includes>
+                    <include>io.phasetwo.keycloak.magic.*</include>
+                  </includes>
+                </configuration>
+              </execution>
               <execution>
                 <id>merge</id>
                 <phase>test</phase>

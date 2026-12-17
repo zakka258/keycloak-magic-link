@@ -69,6 +69,9 @@ public class MagicLinkContinuationAuthenticator extends UsernamePasswordForm {
       context.success();
     } else if (attemptedUsername == null) {
       super.authenticate(context);
+    } else if (MagicLink.isPassive(context)) {
+      log.debugf("Passive request, not sending a magic link to %s", attemptedUsername);
+      super.authenticate(context);
     } else {
       String sessionInitiated = context.getAuthenticationSession().getAuthNote(SESSION_INITIATED);
       if (StringUtil.isBlank(sessionInitiated)) {
@@ -159,7 +162,10 @@ public class MagicLinkContinuationAuthenticator extends UsernamePasswordForm {
 
     String clientId = context.getSession().getContext().getClient().getClientId();
 
-    EventBuilder event = context.newEvent();
+    // Clone rather than context.newEvent(): newEvent() replaces the flow's LOGIN-typed event with
+    // an untyped one, and enabledUser() then fails with "Attempted to define event error without
+    // first setting the event type" (Keycloak 26.8+).
+    EventBuilder event = context.getEvent().clone();
 
     UserModel user =
         MagicLink.getOrCreate(
